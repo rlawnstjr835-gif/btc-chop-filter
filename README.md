@@ -1,133 +1,126 @@
-# btc-chop-filter
+# chopfilter
 
-Does a standard ADX chop filter help a simple BTC trend strategy? This repo is an honest 4H backtest on OKX `BTC-USDT-SWAP`, built with Grok Bot.
+Small, no-lookahead **chop filters** for trading strategies: ADX, Choppiness Index and Bollinger-width squeeze, as pure pandas functions plus a helper that gates any strategy's entries. Built with Grok Bot.
 
-Write-up: [X post](https://x.com/Enjo_Kim/status/2129797256614469818).
+It started as an honest BTC backtest ([X post](https://x.com/Enjo_Kim/status/2129797256614469818)) asking whether a standard ADX filter helps a simple EMA trend system. This repo is the reusable module behind it, plus the same test on ETH and gold. **Short answer: it helped on BTC and did not generalise to ETH or XAU.** Numbers and caveats below.
 
-![Equity curves: buy and hold vs EMA 20/50 baseline vs ADX(14) < 20 filter](equity_curve.png)
+![Equity: EMA 20/50 baseline vs ADX(14) < 20 entry filter on BTC, ETH, XAU](docs/equity_by_asset.png)
 
-Over 3.3 years, skipping entries when ADX(14) is under 20 raised the EMA 20/50 long/short system's full-sample return from **+156.26%** to **+284.44%** and cut max drawdown from **45.01%** to **37.24%**. The same cutoff also won on a held-out last year. A tighter ADX < 25 cutoff looked better in-sample and then lagged. This is one study on one market, not a live system and not financial advice.
-
-## How to run
+## Install
 
 ```bash
-python3 -m pip install -r requirements.txt
-python3 fetch_data.py    # downloads OKX public 4H candles (optional if the bundled CSV is present)
-python3 backtest.py
-python3 plot_charts.py
+pip install git+https://github.com/rlawnstjr835-gif/btc-chop-filter.git
+# or from a clone:  pip install -e .            (examples: pip install -e ".[examples]", tests: pip install -e ".[dev]")
 ```
 
-`fetch_data.py` writes `btc_usdt_swap_4h.csv`. A snapshot used for the numbers below (7,199 confirmed 4H bars, about 0.6 MB) is included so you can reproduce the tables without hitting the API. Re-running the fetch will pull a later end date.
+Needs Python 3.9+, pandas and numpy.
 
-Requires Python 3 with pandas, numpy, and matplotlib.
+## Usage
 
-## Data
+```python
+import pandas as pd
+from chopfilter import is_choppy, ChopFilter, gate_position
 
-| | |
+df = pd.read_csv("ohlc.csv", parse_dates=["timestamp"], index_col="timestamp")   # open, high, low, close
+
+choppy = is_choppy(df, method="adx", threshold=20)        # bool Series: True = skip new entries
+raw = (df.close.ewm(span=20, adjust=False).mean() > df.close.ewm(span=50, adjust=False).mean()).map({True: 1, False: -1})
+position = gate_position(raw, choppy)                      # your strategy's target position, minus entries in chop
+# position at bar t is decided on bar t's close: fill it at bar t+1's open
+
+flt = ChopFilter("bbw", 20)                                # reusable object: flt(df) -> bool Series
+signals = flt.gate_entries(entry_signal, df)               # or zero out discrete +1/-1 entry events
+```
+
+## API
+
+| Function | What it does |
 |---|---|
-| Source | OKX public API, no auth: `/api/v5/market/history-candles` plus `/api/v5/market/candles` for the latest bars |
-| Instrument | `BTC-USDT-SWAP` |
-| Timeframe | 4-hour candles, confirmed bars only (`confirm=1`) |
-| Range | 2023-08-25 04:00 UTC to 2026-12-06 20:00 UTC |
-| Bars | 7,199, with no missing 4H slots and no OHLC violations |
+| `is_choppy(df, method="adx", threshold=None, *, nan_is_choppy=False, **params)` | Boolean Series, `True` where bar *t* is choppy (data up to *t* only). Methods: `"adx"` (`ADX(14) < 20`), `"ci"` (`CI(14) > 61.8`), `"bbw"` (BB-width percentile(20, 2σ, 100 bars) `< 20`). Warmup bars are `False` unless `nan_is_choppy=True`. `**params` override indicator settings (`n=`, `k=`, `lookback=`). |
+| `ChopFilter(method, threshold, nan_is_choppy, params)` | Frozen config. `f(df)` -> choppy flags, `f.indicator(df)`, `f.gate_entries(signal, df)`, `f.gate_position(target, df)`. |
+| `gate_entries(signal, choppy)` | Sets discrete entry signals (`+1`/`-1`) to `0` on choppy bars. |
+| `gate_position(target, choppy, *, prev_target=None, initial_position=0)` | Filters a desired-position series. A *new* side is only taken on a non-choppy bar. An opposite signal in chop exits to flat (it does not flip). A skipped entry is not retried later in the same trend leg. |
+| `adx(df, n=14)`, `choppiness_index(df, n=14)`, `bb_width(close, n=20, k=2)`, `bb_width_percentile(close, n=20, k=2, lookback=100)`, `true_range(df)`, `wilder_smooth(s, n)` | The raw indicators. Warmup is `NaN`. Everything is type-hinted and documented. |
 
-## Method
+**No lookahead.** Every value at bar *t* depends only on bars `<= t`. Tests append future bars (and wreck them) and assert earlier values do not change.
 
-**Baseline.** EMA 20 / EMA 50 close cross, long and short, always in the market after the first signal. Classic defaults, no tuning.
+## Methods
 
-**Execution.** Indicators and signals use closed bars only. A signal on bar *t* is filled at the open of bar *t+1*. No lookahead.
-
-**Costs.** 0.05% taker fee on notional, charged on every entry and every exit. This is a conservative OKX-style taker rate. Funding payments on the perpetual, and slippage, are **not** included.
-
-**Filters.** Same baseline, except new entries are skipped when the market is flagged as choppy. An opposite-side cross during chop exits to flat; it does not flip. Filters and cutoffs are textbook values, not fit to this sample:
-
-1. `ADX(14) < 20` — classic “weak trend” cutoff
-2. `ADX(14) < 25` — the other common cutoff, reported so 20 is not cherry-picked
-3. Choppiness Index `(14) > 61.8` — the usual “choppy” threshold
-4. Bollinger bandwidth (20, 2σ) percentile rank over 100 bars `< 20`
-
-**Warmup.** The first 150 bars are used only to seed EMA, ADX, CI, and the 100-bar bandwidth percentile. Trading starts on 2023-09-19 04:00 UTC.
-
-**In-sample / out-of-sample.** The last 30% of post-warmup bars are held out. In-sample and out-of-sample are run **separately**, each starting flat and force-closing on the last close of that sample (exit fee included).
-
-| Sample | Start (UTC) | End (UTC) |
-|---|---|---|
-| In-sample (~70%) | 2023-09-19 04:00 | 2025-12-19 08:00 |
-| Out-of-sample (~30%) | 2025-12-19 12:00 | 2026-12-06 20:00 |
-| Full (continuous) | 2023-09-19 04:00 | 2026-12-06 20:00 |
-
-Because the full run is continuous, `(1 + IS) × (1 + OOS) − 1` is close to, but not identical to, the full-sample return (a trade may span the split in the continuous path).
-
-**Position sizing.** 100% of equity on each trade, linear USDT-margined PnL for shorts.
+* **ADX(14) < 20.** Wilder's trend-strength index; below ~20 means little directional movement.
+* **Choppiness Index(14) > 61.8.** `100·log10(ΣTR / (maxHigh − minLow)) / log10(n)`; high = sideways. In practice it rarely fires on 4H crypto (5–9% of bars), so it barely changes results.
+* **Bollinger bandwidth percentile < 20.** `(upper − lower)/middle` ranked against the last 100 bars. This flags a volatility squeeze, which is not strictly chop (squeezes often precede breakouts).
 
 ## Results
 
-Returns are equity-to-equity, including the 0.05% fees. Max drawdown is marked on the bar-close equity curve. Win rate and profit factor use completed trades (open trades are closed at the sample’s last close). Trades/day uses calendar days in the sample. Chop share is the fraction of signal bars the filter flagged.
+Example system: EMA 20/50 close cross, always long or short once started, 4H bars, OKX perpetuals (`BTC/ETH/XAU-USDT-SWAP`), data to 2026-12-06 20:00 UTC. Signals on a closed bar fill at the next bar's open. **Fee 0.05% per side. Funding payments and slippage are NOT included**, and funding can matter a lot for always-in perp positions. 100% of equity per trade. The first 150 bars are warmup. The last 30% of the remaining bars are out-of-sample; each sample is run separately starting flat. In an ADX-filtered run, entries are skipped when `ADX(14) < 20`; an opposite cross in chop exits to flat.
 
-### Full sample (2023-09-19 to 2026-12-06)
+Each cell: total return / max drawdown / trade count.
 
-| Variant | Return | Max DD | Trades | Win rate | Profit factor | Trades/day | Chop share |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Buy and hold | +72.85% | −66.29% | 1 | — | — | — | — |
-| Baseline EMA 20/50 | +156.26% | −45.01% | 125 | 32.8% | 1.593 | 0.106 | 0.0% |
-| ADX(14) < 20 | +284.44% | −37.24% | 74 | 37.8% | 2.225 | 0.063 | 26.0% |
-| ADX(14) < 25 | +134.53% | −29.11% | 36 | 33.3% | 2.963 | 0.031 | 47.4% |
-| CI(14) > 61.8 | +166.46% | −45.01% | 124 | 33.1% | 1.619 | 0.106 | 6.4% |
-| BB width pctl < 20 | +272.33% | −40.14% | 102 | 36.3% | 1.924 | 0.087 | 21.6% |
+| Asset | Sample | Buy & hold | Baseline EMA 20/50 | + ADX(14) < 20 | Verdict |
+|---|---|---:|---:|---:|---|
+| BTC | full | +72.8% / DD 66.3% | +156.3% / DD 45.0% / 125 tr | +284.4% / DD 37.2% / 74 tr | helped (return and drawdown) |
+| BTC | out-of-sample | -47.4% / DD 56.5% | +79.0% / DD 14.1% / 36 tr | +122.4% / DD 12.5% / 19 tr | helped (return and drawdown) |
+| ETH | full | -12.5% / DD 73.4% | -6.8% / DD 61.9% / 139 tr | -27.7% / DD 59.4% / 70 tr | **hurt** return, slightly better drawdown |
+| ETH | out-of-sample | -51.7% / DD 61.8% | -5.2% / DD 51.3% / 42 tr | +7.2% / DD 43.4% / 17 tr | helped (return and drawdown) |
+| XAU | full | +17.2% / DD 38.0% | +13.7% / DD 19.8% / 59 tr | -0.7% / DD 25.5% / 37 tr | **hurt** (return and drawdown) |
+| XAU | out-of-sample | -12.1% / DD 26.3% | -0.1% / DD 15.9% / 23 tr | -8.2% / DD 16.7% / 15 tr | **hurt** (return and drawdown) |
 
-Buy and hold: long at the first tradable open (26,820.3), exit at the last close (46,405.2), 0.05% fee each side. Its max drawdown uses the close path (peak close 125,343 on 2025-10-06, trough 42,251.2 on 2026-12-05).
+All filters and samples (total return only):
 
-### In-sample (2023-09-19 to 2025-12-19)
+| Asset | Sample | Baseline | ADX < 20 | ADX < 25 | CI > 61.8 | BB width pctl < 20 |
+|---|---|---:|---:|---:|---:|---:|
+| BTC | full | +156.3% | +284.4% | +134.5% | +166.5% | +272.3% |
+| BTC | in-sample | +45.9% | +72.9% | +93.8% | +45.9% | +85.2% |
+| BTC | out-of-sample | +79.0% | +122.4% | +21.0% | +86.1% | +105.0% |
+| ETH | full | -6.8% | -27.7% | +75.5% | -7.5% | -53.0% |
+| ETH | in-sample | -1.4% | -32.6% | +8.1% | -7.3% | -42.4% |
+| ETH | out-of-sample | -5.2% | +7.2% | +62.4% | +0.1% | -18.2% |
+| XAU | full | +13.7% | -0.7% | -12.7% | +15.8% | +6.6% |
+| XAU | in-sample | +13.4% | +8.1% | -11.4% | +15.5% | +16.1% |
+| XAU | out-of-sample | -0.1% | -8.2% | -1.5% | -0.1% | -8.5% |
 
-| Variant | Return | Max DD | Trades | Win rate | Profit factor | Trades/day | Chop share |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Buy and hold | +228.36% | — | 1 | — | — | — | — |
-| Baseline EMA 20/50 | +45.93% | −45.01% | 89 | 30.3% | 1.388 | 0.108 | 0.0% |
-| ADX(14) < 20 | +72.86% | −37.24% | 55 | 34.5% | 1.703 | 0.067 | 25.5% |
-| ADX(14) < 25 | +93.77% | −29.11% | 28 | 32.1% | 2.823 | 0.034 | 46.9% |
-| CI(14) > 61.8 | +45.93% | −45.01% | 89 | 30.3% | 1.388 | 0.108 | 6.3% |
-| BB width pctl < 20 | +85.17% | −40.14% | 74 | 33.8% | 1.620 | 0.090 | 21.2% |
+Samples: BTC and ETH have 7,199 bars (2023-08-25 to 2026-12-06), in-sample 2023-09-19 → 2025-12-19, out-of-sample 2025-12-19 → 2026-12-06. XAU-USDT-SWAP only listed on OKX in April 2025, so it has just 3,640 bars (2025-04-09 → 2026-12-06): in-sample 2025-05-04 → 2026-06-15, out-of-sample 2026-06-15 → 2026-12-06. Full per-filter metrics (win rate, profit factor, chop share) are in [`results/`](results/).
 
-### Out-of-sample (2025-12-19 to 2026-12-06)
+### What this does and does not show
 
-| Variant | Return | Max DD | Trades | Win rate | Profit factor | Trades/day | Chop share |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Buy and hold | −47.41% | −56.54% | 1 | — | — | — | — |
-| Baseline EMA 20/50 | +79.02% | −14.06% | 36 | 38.9% | 2.345 | 0.102 | 0.0% |
-| ADX(14) < 20 | +122.40% | −12.51% | 19 | 47.4% | 4.734 | 0.054 | 27.2% |
-| ADX(14) < 25 | +21.04% | −10.44% | 8 | 37.5% | 3.853 | 0.023 | 48.4% |
-| CI(14) > 61.8 | +86.14% | −13.94% | 35 | 40.0% | 2.526 | 0.099 | 6.5% |
-| BB width pctl < 20 | +104.98% | −14.06% | 28 | 42.9% | 3.162 | 0.079 | 22.2% |
+* **BTC: the filter helped.** ADX(14) < 20 raised return and cut drawdown in-sample, out-of-sample and overall. ADX < 25 looked better in-sample and then lagged badly out-of-sample (+21% vs +79% baseline), a clear overfitting warning.
+* **ETH and XAU: ADX < 20 did not help overall.** On ETH it cut full-sample return from -6.8% to -27.7% (it only helped in the last 30%). On XAU it hurt both full and out-of-sample. The 20 cutoff came from BTC's textbook default and was not tuned on ETH or XAU, so this is an honest transfer test, and it failed.
+* On ETH the ADX < 25 cutoff looks great (+75.5%), but picking it after seeing ETH's results would just be overfitting the other way. It also lost on XAU (-12.7%). The cutoff that works is asset- and period-specific.
+* The Choppiness Index (61.8) barely triggers on these markets and changes little. The bandwidth squeeze behaves like ADX < 20 (good on BTC, bad on ETH).
+* So treat `chopfilter` as a **tool for testing a chop gate on your own strategy and market**, not as a free edge.
 
-ADX(14) < 20 is the justified headline filter because it improved return and drawdown in **both** windows. The equity chart above compares that filter with the unfiltered baseline and with buy and hold.
+## Reproduce
 
-![BTC price with ADX(14) < 20 periods shaded](price_chop_shading.png)
+```bash
+pip install -e ".[examples]"
+python examples/compare_assets.py --plot         # fetches OKX public candles, writes results/ and docs/equity_by_asset.png
+python examples/compare_assets.py --inst BTC-USDT-SWAP --end ""   # one instrument, up to the latest bar
+```
 
-## Takeaway
+`examples/` also holds the little backtest engine (`engine.py`) and an OKX public-API fetcher with a local cache (`okx_data.py`). **Raw OKX candle data is not included in this repo** (OKX API terms): it is downloaded at runtime into the git-ignored `.cache/`. Re-running later or with a different `--end` will give different numbers than the table above, which uses data through 2026-12-06 20:00 UTC. Only aggregate results and charts are committed.
 
-A standard ADX(14) < 20 entry filter helped this system, in-sample and out-of-sample. Versus the unfiltered EMA cross it raised return and reduced max drawdown in both windows, while cutting trade count by about 40%.
+## Tests
 
-Two other results matter as much as that headline, because they stop the story from being tidier than the data.
+```bash
+pip install -e ".[dev]"
+pytest
+```
 
-1. **The tighter ADX < 25 cutoff is a warning, not a winner.** It looked best in-sample (highest return, lowest drawdown). Out-of-sample it still had a slightly milder drawdown, but return collapsed to +21% against +79% for the baseline and +122% for ADX < 20. It flagged almost half the bars as chop and missed too much of the 2026 trend. This is why ADX < 20, not the in-sample favourite, is treated as the justified filter.
+44 tests: ADX against a plain-Python Wilder reference and against the [`ta`](https://github.com/bukosabino/ta) library (test-only dependency), Choppiness Index and Bollinger width against hand/loop references and known values, no-lookahead checks (append or corrupt future bars, earlier values unchanged), NaN warmup lengths, short, empty, flat and NaN-containing input, gating semantics, and the example engine's next-open fill and fee math.
 
-2. **Path dependence is large.** In-sample, Bitcoin was in a bull market: buy and hold returned +228%, and the long/short baseline only +46% because it also took shorts. Out-of-sample, Bitcoin fell from an 88,157 open on 2025-12-19 to a 46,405 close (and a 42,251 trough); buy and hold lost 47%, while the trend system made money on shorts. The filter’s full-sample edge is real in this window, but it is not a claim that the same numbers will repeat, or that this beats buy and hold in every regime.
+## Limitations
 
-The other two filters, briefly:
+* One simple trend system. The filter's value depends heavily on the strategy; the verdict table is for EMA 20/50 only.
+* The cutoffs are textbook defaults and are not optimised; no walk-forward optimisation or multi-seed robustness was done.
+* BTC dominates the "helped" story, and BTC's out-of-sample year (2026) was a strong downtrend that suited a long/short trend system. XAU has under two years of data on OKX.
+* Funding rates and slippage are excluded. Always-in perp strategies pay or receive funding continuously.
+* ADX is smoothed recursively, so the first `2n−1` bars are `NaN`; very short series return all-`NaN` rather than raising.
+* Research code. Not financial advice, not a signal service. Past results do not predict future returns.
 
-- **CI(14) > 61.8** barely fired on BTC 4H (about 6% of bars). Results are almost the same as the baseline. On this market and timeframe, the textbook 61.8 threshold is too strict to be a useful chop gate.
-- **Bollinger width percentile < 20** also improved full-sample and out-of-sample return, with a smaller drawdown improvement than ADX < 20, and with no out-of-sample drawdown improvement versus baseline. Bandwidth squeeze is also not a pure “chop” flag; it can precede breakouts. It is a supportive check, not the primary result.
+## Original study
 
-## Caveats
-
-- One instrument, one timeframe, one trend rule. This is not a robust walk-forward across markets.
-- Thresholds were not grid-searched, but two common ADX cutoffs were tested, and they disagree out-of-sample. The ADX < 25 result is a clear overfitting risk: it won in-sample and lagged badly out-of-sample. Any further fitting would overstate the edge.
-- Max drawdown is still large: 37% even with the better filter.
-- Trade rate is about 0.06–0.11 trades per day (one trade every 9–16 days). This is a 4H swing system, not a 1–2 trades/day desk.
-- Win rate in the 30–40% range is normal for trend following (losses are more frequent, winners are larger), which is why profit factor is the more informative quality metric here.
-- Costs omitted: slippage and perpetual **funding** fees. Funding especially can change always-in perp results over multi-year holds.
-- Past backtests are not a forecast. This repository is research code, **not financial advice**, and not a signal service.
+The original BTC write-up charts, from the first release of this repo, are kept in `docs/`: [equity curve](docs/btc_equity_curve.png) and [price with chop periods shaded](docs/btc_price_chop_shading.png). The numbers in the BTC rows above reproduce that study exactly.
 
 ## License
 
-MIT. Copyright (c) 2026 Enjo.
+MIT. Copyright (c) 2026 Enjo. See [LICENSE](LICENSE).
